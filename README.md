@@ -12,29 +12,35 @@ Upload this folder to any HTTPS static host (Netlify, Cloudflare Pages, GitHub P
 Then use "Install" (Chrome/Edge) or Share > Add to Home Screen (iPhone/iPad).
 
 ## Features
-- Edit existing text line by line (the old text is removed from the file), add text boxes
-- Signatures (draw, type or photo), images, highlight, pen, box, circle, check and cross
-- Redaction that deletes the content underneath, and whiteout that only covers it
+- Home screen of documents saved in this browser: open, rename, search, delete one or all
+- Fill real PDF form fields; detects lines, boxes and checkboxes on flat forms
+- Edit existing text line by line (old text is removed from the file), add text
+- Align text, or center it in a box, circle or table cell
+- Fonts: Liberation Sans, Liberation Serif, Liberation Mono, Carlito, Caladea
+- Signatures, images, highlight, draw, shapes, check and cross marks
+- Redaction (deletes content underneath) and whiteout (covers only)
 - Pages: reorder, rotate, delete, add blank, merge PDFs and images, save one page
 - Password-protected PDFs can be opened (the saved copy has no password)
-- Undo/redo, autosave and resume
+- Undo/redo, light and dark themes
 
 ## Limits
-- Edited lines use Arial, Times or Courier look-alikes, not the original font
+- Edited lines use one of the fonts above, not the original font
 - One line at a time: no paragraph reflow; a line with mixed styles becomes one style
-- Scanned pages have no editable text (no OCR); vertical or angled text is not editable
-- Form fields are not filled in; type over them instead
+- Scanned pages have no editable text or detected blanks (no OCR)
+- Blank detection on flat forms is a best guess and can miss or over-mark areas
+- Form fields in PDFs you add to an open document are flattened (no longer fillable)
 - Editing breaks any existing certificate signature
 - Redaction does not clear document metadata or bookmarks
-- Autosave keeps the last document, unredacted original included, in this browser's storage
+- Saved documents, unredacted originals included, stay in this browser until you delete them
 
 ## Updating
 After changing any file, bump VERSION in sw.js.
 
 ## Code
-index.html, style.css, app.js (interface), engine.js (PDF work), sw.js (offline).
+index.html, style.css, app.js (editor), ui.js (menus and dialogs), library.js (saved documents),
+engine.js (PDF work), sw.js (offline).
 
 ## Licenses
 - MuPDF.js: AGPL-3.0. If you distribute or host this for others, you must make your source
   available under the AGPL, or buy a commercial license from Artifex.
-- pdf-lib and fontkit: MIT. Liberation and Instrument Sans fonts: SIL Open Font License. Lucide icons: ISC.
+- pdf-lib and fontkit: MIT. Liberation, Carlito, Caladea and Instrument Sans fonts: open font licenses (OFL; Caladea Apache 2.0). Lucide icons: ISC.

@@ -5,9 +5,16 @@ import * as PDFLib from './vendor/pdf-lib.esm.min.js';
 const { PDFDocument, rgb, degrees, BlendMode, LineCapStyle,
   pushGraphicsState, popGraphicsState, concatTransformationMatrix } = PDFLib;
 
-export const FONT_FILES = { sans: 'LiberationSans', serif: 'LiberationSerif', mono: 'LiberationMono' };
+export const FONT_FILES = { sans: 'LiberationSans', serif: 'LiberationSerif', mono: 'LiberationMono', calibri: 'Carlito', cambria: 'Caladea' };
+export const FONT_NAMES = {
+  sans: { name: 'Liberation Sans', like: 'matches Arial' },
+  serif: { name: 'Liberation Serif', like: 'matches Times New Roman' },
+  mono: { name: 'Liberation Mono', like: 'matches Courier New' },
+  calibri: { name: 'Carlito', like: 'matches Calibri' },
+  cambria: { name: 'Caladea', like: 'matches Cambria' },
+};
 // Baseline position from the top of a line box (line height 1.15), as a fraction of size.
-export const ASCENT = { sans: 0.92, serif: 0.91, mono: 0.84 };
+export const ASCENT = { sans: 0.92, serif: 0.91, mono: 0.84, calibri: 0.917, cambria: 0.939 };
 export const LINE_HEIGHT = 1.15;
 
 const variant = (o) => (o.bold && o.italic ? 'BoldItalic' : o.bold ? 'Bold' : o.italic ? 'Italic' : 'Regular');
@@ -52,9 +59,11 @@ export function textLines(bytes, index) {
           const name = font.getName();
           Object.assign(line, {
             x: origin[0], baseline: origin[1], size,
-            font: font.isMono() || /courier|mono|consol/i.test(name) ? 'mono'
-              : /sans|arial|helvetica|calibri|verdana/i.test(name) ? 'sans'
-              : font.isSerif() || /times|georgia|cambria|garamond/i.test(name) ? 'serif' : 'sans',
+            font: /calibri|carlito/i.test(name) ? 'calibri'
+              : /cambria|caladea/i.test(name) ? 'cambria'
+              : font.isMono() || /courier|mono|consol/i.test(name) ? 'mono'
+              : /sans|arial|helvetica|verdana/i.test(name) ? 'sans'
+              : font.isSerif() || /times|georgia|garamond/i.test(name) ? 'serif' : 'sans',
             bold: font.isBold() || /bold|black|heavy/i.test(name),
             italic: font.isItalic() || /italic|oblique/i.test(name),
             color: toHex(color),
@@ -88,6 +97,140 @@ export function objectRect(o, r = { x: 0, y: 0, w: o.w, h: o.h }) {
 
 const overlaps = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
 
+/* ---------- Input detection ---------- */
+const isOn = (w) => {
+  const state = w.getObject().get('AS');
+  return state.isName() && state.asName() !== 'Off';
+};
+
+function formFields(page) {
+  const fields = [];
+  page.getWidgets().forEach((w, k) => {
+    const type = w.isText() ? 'text' : w.isCheckbox() ? 'checkbox' : w.isRadioButton() ? 'radio' : w.isChoice() ? 'choice' : null;
+    if (!type) return;
+    const toggle = type === 'checkbox' || type === 'radio';
+    fields.push({
+      k, type, rect: w.getBounds(), name: w.getName(), label: w.getLabel() || w.getName(),
+      value: toggle ? isOn(w) : w.getValue(),
+      options: type === 'choice' ? w.getOptions() : null,
+      multiline: type === 'text' && w.isMultiline(),
+      maxLen: type === 'text' ? w.getMaxLen() : 0,
+      readOnly: w.isReadOnly(),
+    });
+  });
+  return fields;
+}
+
+// Straight lines and rectangles drawn on the page, in view coordinates.
+function vectors(page) {
+  const lines = [], rects = [];
+  const collect = (path, ctm, stroked) => {
+    let sub = [], curved = false;
+    const at = (x, y) => [x * ctm[0] + y * ctm[2] + ctm[4], x * ctm[1] + y * ctm[3] + ctm[5]];
+    const flush = () => {
+      if (sub.length > 1 && !curved && rects.length + lines.length < 3000) {
+        const xs = sub.map((p) => p[0]), ys = sub.map((p) => p[1]);
+        const r = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+        const w = r[2] - r[0], h = r[3] - r[1];
+        const square = sub.every((p) => (Math.abs(p[0] - r[0]) < 1 || Math.abs(p[0] - r[2]) < 1)
+          && (Math.abs(p[1] - r[1]) < 1 || Math.abs(p[1] - r[3]) < 1));
+        if (h < 2 && w >= 45 && (stroked || sub.length >= 4)) lines.push(r);
+        else if (sub.length >= 4 && square && w >= 6 && h >= 6) rects.push(r);
+      }
+      sub = []; curved = false;
+    };
+    path.walk({
+      moveTo(x, y) { flush(); sub.push(at(x, y)); },
+      lineTo(x, y) { sub.push(at(x, y)); },
+      curveTo() { curved = true; },
+      closePath() {},
+    });
+    flush();
+  };
+  const device = new mupdf.Device({
+    fillPath: (path, evenOdd, ctm) => collect(path, ctm, false),
+    strokePath: (path, stroke, ctm) => collect(path, ctm, true),
+  });
+  page.runPageContents(device, mupdf.Matrix.identity);
+  device.close();
+  return { lines, rects };
+}
+
+/** Real form fields, blanks on flat forms, and shapes that text can be centred in. */
+export function analyzePage(bytes, index) {
+  return withDoc(bytes, (doc) => {
+    const page = doc.loadPage(index);
+    const fields = formFields(page);
+    const [bx0, by0, bx1, by1] = page.getBounds();
+    const chars = [], blanks = [];
+    let run = null, size = 0;
+    const endRun = () => {
+      if (run && run.n >= 4) blanks.push({ type: 'line', rect: [run.x0, run.y - size * 1.1, run.x1, run.y + 1] });
+      run = null;
+    };
+    page.toStructuredText('preserve-whitespace').walk({
+      onChar(c, origin, font, s, quad) {
+        const x = (quad[0] + quad[6]) / 2, y = (quad[1] + quad[7]) / 2;
+        if (c === '_') {
+          size = s;
+          run ||= { x0: quad[0], y: origin[1], n: 0 };
+          run.x1 = quad[2]; run.n++;
+        } else {
+          endRun();
+          if (c === '☐' || c === '□') blanks.push({ type: 'check', rect: [quad[0], quad[1] + s * 0.2, quad[2], origin[1]] });
+          else if (c.trim()) chars.push([x, y]);
+        }
+      },
+      endLine: endRun,
+    });
+    const hasText = (r) => chars.some(([x, y]) => x > r[0] && x < r[2] && y > r[1] && y < r[3]);
+    const { lines, rects } = vectors(page);
+    const shapes = [];
+    for (const r of rects) {
+      const w = r[2] - r[0], h = r[3] - r[1];
+      if (w > (bx1 - bx0) * 0.95 && h > (by1 - by0) * 0.8) continue;
+      if (w >= 14 && h >= 10) shapes.push(r);
+      if (w <= 22 && h <= 22 && w / h > 0.7 && w / h < 1.4) { if (!hasText(r)) blanks.push({ type: 'check', rect: r }); }
+      else if (w >= 36 && h >= 12 && h <= 90 && !hasText(r)) blanks.push({ type: 'box', rect: r });
+    }
+    for (const l of lines) {
+      const area = [l[0], l[1] - 16, l[2], l[1] - 1];
+      const edge = rects.some((r) => (Math.abs(r[1] - l[1]) < 2 || Math.abs(r[3] - l[1]) < 2) && l[0] >= r[0] - 2 && l[2] <= r[2] + 2);
+      if (!edge && l[2] - l[0] < (bx1 - bx0) * 0.92 && !hasText(area)) blanks.push({ type: 'line', rect: area });
+    }
+    // Drop duplicates and anything already covered by a real form field.
+    const seen = [];
+    const unique = blanks.filter((b) => {
+      const cx = (b.rect[0] + b.rect[2]) / 2, cy = (b.rect[1] + b.rect[3]) / 2;
+      const inside = (r) => cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3];
+      if (fields.some((f) => inside(f.rect)) || seen.some(inside)) return false;
+      seen.push(b.rect);
+      return true;
+    });
+    return { fields, blanks: unique.slice(0, 300), shapes: shapes.slice(0, 600) };
+  });
+}
+
+/** Write the user's values into the page's form fields. values: {widgetIndex: value} */
+function fillFields(doc, index, values = {}) {
+  if (!Object.keys(values).length) return [];
+  const widgets = doc.loadPage(index).getWidgets();
+  const unicode = [];
+  for (const [k, value] of Object.entries(values)) {
+    const w = widgets[k];
+    if (!w) continue;
+    if (w.isText() || w.isChoice()) {
+      w.isText() ? w.setTextValue(value) : w.setChoiceValue(value);
+      // Standard form fonts only cover Western European characters.
+      if (/[^\x20-\x7e\xa0-\xff\n\r\t€‚„…†‡‰‹Œ‘’“”•–—™›œŸ]/.test(value)) unicode.push({ name: w.getName(), choice: w.isChoice() });
+    } else if (w.isCheckbox()) {
+      if (isOn(w) !== value) w.toggle();
+    } else if (value && !isOn(w)) w.toggle();
+    w.update();
+  }
+  return unicode;
+}
+
 /** Permanently remove replaced text and redacted areas from one mupdf page. */
 function scrub(doc, index, objects) {
   const page = doc.loadPage(index);
@@ -119,9 +262,10 @@ function scrub(doc, index, objects) {
 }
 
 /** Render one page to PNG, previewing any text removal and redaction. */
-export function renderPage(bytes, index, scale, objects = []) {
+export function renderPage(bytes, index, scale, objects = [], fields = null) {
   return withDoc(bytes, (doc) => {
     let target = doc, i = index, tmp = null;
+    if (fields) fillFields(doc, index, fields);
     if (objects.some((o) => o.type === 'redact' || o.orig)) {
       tmp = new mupdf.PDFDocument();
       tmp.graftPage(0, doc, index);
@@ -157,6 +301,8 @@ export const insertBlank = (bytes, after, w, h) => edit(bytes, (doc) => {
 });
 export const appendPdf = (bytes, other) => edit(bytes, (doc) => {
   withDoc(other, (src) => {
+    // Form fields can't be carried across documents, so keep their appearance as page content.
+    src.asPDF().bake(false, true);
     for (let k = 0; k < src.countPages(); k++) doc.graftPage(-1, src, k);
   });
 });
@@ -186,10 +332,11 @@ const color = (hex) => rgb(...[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2),
  * pages: [{objects}], loadFont(name) -> Uint8Array
  */
 export async function exportPdf(bytes, pages, loadFont, only = null) {
-  const matrices = [];
+  const matrices = [], unicode = [];
   const cleaned = withDoc(bytes, (doc) => {
     pages.forEach((p, i) => {
       matrices[i] = mupdf.Matrix.invert(doc.loadPage(i).getTransform()); // view -> PDF user space
+      unicode.push(...fillFields(doc, i, p.fields));
       scrub(doc, i, p.objects);
     });
     return save(doc);
@@ -203,6 +350,14 @@ export async function exportPdf(bytes, pages, loadFont, only = null) {
     if (!fonts.has(key)) fonts.set(key, await out.embedFont(await loadFont(key), { subset: false }));
     return fonts.get(key);
   };
+
+  if (unicode.length) {
+    const form = out.getForm(), font = await getFont({ font: 'sans' });
+    for (const f of unicode) {
+      try { (f.choice ? form.getDropdown(f.name) : form.getTextField(f.name)).updateAppearances(font); }
+      catch (e) { console.warn('Field appearance not updated', f.name, e); }
+    }
+  }
 
   for (let i = 0; i < pages.length; i++) {
     const page = out.getPage(i);
@@ -218,7 +373,7 @@ export async function exportPdf(bytes, pages, loadFont, only = null) {
       page.pushOperators(popGraphicsState());
     }
   }
-  const result = await out.save();
+  const result = await out.save({ updateFieldAppearances: false });
   if (only === null) return result;
   return withDoc(result, (src) => {
     const one = new mupdf.PDFDocument();
@@ -236,11 +391,16 @@ async function drawObject(doc, page, o, getFont) {
       if (!o.text) return;
       const font = await getFont(o);
       const supported = new Set(font.getCharacterSet());
-      o.text.replace(/\t/g, '    ').split('\n').forEach((line, n) => {
+      const rows = o.text.replace(/\t/g, '    ').split('\n');
+      // Text in a fixed area (a shape or a blank) is placed inside that area.
+      const spare = o.fixed ? o.h - rows.length * LINE_HEIGHT * o.size : 0;
+      const top = o.valign === 'bottom' ? spare : spare / 2;
+      rows.forEach((line, n) => {
         // Characters the font lacks become "?" (the editor warns about them).
         const safe = [...line].map((c) => (supported.has(c.codePointAt(0)) ? c : '?')).join('');
         if (safe) page.drawText(safe, {
-          x: 0, y: -(o.size * (ASCENT[o.font] + n * LINE_HEIGHT)),
+          x: (o.w - font.widthOfTextAtSize(safe, o.size)) * ({ center: 0.5, right: 1 }[o.align] || 0),
+          y: -(top + o.size * (ASCENT[o.font] + n * LINE_HEIGHT)),
           size: o.size, font, color: color(o.color),
         });
       });
